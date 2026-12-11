@@ -1,0 +1,84 @@
+name: "Bot pull request"
+description: "Opens a pull request from the tardis-bot fork, approves it with both coordinator tokens and enables squash auto-merge"
+
+inputs:
+  title:
+    description: "Pull request title; the commit message is 'Automated changes for <title>'"
+    required: true
+  body:
+    description: "Pull request body"
+    required: true
+  branch:
+    description: "Branch created on the tardis-bot fork"
+    required: true
+  base:
+    description: "Base branch of the pull request"
+    required: true
+  bot-token:
+    description: "Token that pushes to the tardis-bot fork and opens the pull request"
+    required: true
+  infrastructure-token:
+    description: "INFRASTRUCTURE_COORDINATOR_TOKEN, approves and enables auto-merge"
+    required: true
+  core-token:
+    description: "CORE_COORDINATOR_TOKEN, gives the second approval"
+    required: true
+
+outputs:
+  pull-request-operation:
+    description: "created, updated, closed or none"
+    value: ${{ steps.create-pr.outputs.pull-request-operation }}
+  pull-request-number:
+    description: "Number of the pull request"
+    value: ${{ steps.create-pr.outputs.pull-request-number }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Get repository name
+      id: repo
+      shell: bash
+      run: echo "name=${GITHUB_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+
+    - name: Create pull request
+      id: create-pr
+      uses: peter-evans/create-pull-request@v8
+      with:
+        token: ${{ inputs.bot-token }}
+        committer: TARDIS Bot <tardis.sn.bot@gmail.com>
+        author: TARDIS Bot <tardis.sn.bot@gmail.com>
+        branch: ${{ inputs.branch }}
+        base: ${{ inputs.base }}
+        push-to-fork: tardis-bot/${{ steps.repo.outputs.name }}
+        commit-message: Automated changes for ${{ inputs.title }}
+        title: ${{ inputs.title }}
+        body: ${{ inputs.body }}
+        labels: automated, build-docs
+        team-reviewers: tardis-infrastructure
+
+    - name: Wait for pull request
+      if: steps.create-pr.outputs.pull-request-operation == 'created'
+      shell: bash
+      run: sleep 30
+
+    - name: Approve pull request (I)
+      if: steps.create-pr.outputs.pull-request-operation == 'created'
+      shell: bash
+      run: gh pr review ${{ steps.create-pr.outputs.pull-request-number }} --approve
+      env:
+        GITHUB_TOKEN: ${{ inputs.infrastructure-token }}
+
+    - name: Approve pull request (II)
+      if: steps.create-pr.outputs.pull-request-operation == 'created'
+      shell: bash
+      run: gh pr review ${{ steps.create-pr.outputs.pull-request-number }} --approve
+      env:
+        GITHUB_TOKEN: ${{ inputs.core-token }}
+
+    - name: Enable automerge
+      if: steps.create-pr.outputs.pull-request-operation == 'created'
+      uses: peter-evans/enable-pull-request-automerge@v3
+      with:
+        token: ${{ inputs.infrastructure-token }}
+        pull-request-number: ${{ steps.create-pr.outputs.pull-request-number }}
+        merge-method: squash
