@@ -1,0 +1,57 @@
+name: zenodo
+
+# Runs the tardis_zenodo notebook and uploads the generated .zenodo.json as the zenodo_json artifact
+on:
+  workflow_call:
+    inputs:
+      notebook:
+        description: "Notebook in tardis-sn/tardis_zenodo that writes .zenodo.json"
+        required: false
+        default: gather_data.ipynb
+        type: string
+    secrets:
+      BOT_TOKEN:
+        required: true
+      ZENODO_KEY_SECRET_JSON:
+        required: true
+
+defaults:
+  run:
+    shell: bash -l {0}
+
+jobs:
+  zenodo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: tardis-sn/tardis_zenodo
+          token: ${{ secrets.BOT_TOKEN }}
+
+      - name: Wait for Zenodo webhook
+        run: sleep 180
+
+      - name: Setup environment
+        uses: tardis-sn/tardis-actions/setup-env@main
+        with:
+          os-label: linux-64
+          lockfile-path: ./conda-linux-64.lock
+
+      - name: Dump Secret Key
+        run: echo "$KEY_SECRET_JSON" > key_secret.json
+        env:
+          KEY_SECRET_JSON: ${{ secrets.ZENODO_KEY_SECRET_JSON }}
+
+      - name: Run Notebook
+        run: jupyter nbconvert ${{ inputs.notebook }} --to html --execute --ExecutePreprocessor.timeout=6000
+
+      - name: Run Notebook (allow errors)
+        run: jupyter nbconvert ${{ inputs.notebook }} --to html --execute --ExecutePreprocessor.timeout=6000 --allow-errors
+        if: failure()
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zenodo_json
+          path: .zenodo.json
+          if-no-files-found: warn
+          include-hidden-files: true

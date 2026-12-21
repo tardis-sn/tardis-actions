@@ -1,37 +1,24 @@
 name: Save LFS Cache
 
 on:
-  workflow_dispatch:
-    inputs:
-      atom-data-sparse:
-        description: "If true, only downloads atom_data/kurucz_cd23_chianti_H_He.h5"
-        required: false
-        default: false
-        type: boolean
-      regression-data-repo:
-        description: "Repository containing regression data (format: owner/repo)"
-        required: false
-        default: "tardis-sn/tardis-regression-data"
-        type: string
-      allow_lfs_pull:
-        description: "If true, allows LFS pull operations"
-        required: false
-        default: false
-        type: boolean
   workflow_call:
     inputs:
+      regression-data-repo:
+        description: "Repository containing regression data (format: owner/repo)"
+        required: true
+        type: string
       atom-data-sparse:
-        description: "If true, only downloads atom_data/kurucz_cd23_chianti_H_He.h5"
+        description: "If true, only caches atom_data/kurucz_cd23_chianti_H_He_latest.h5"
         required: false
         default: false
         type: boolean
-      regression-data-repo:
-        description: "Repository containing regression data (format: owner/repo)"
-        required: false
-        default: "tardis-sn/tardis-regression-data"
-        type: string
       allow_lfs_pull:
-        description: "If true, allows LFS pull operations"
+        description: "If false, fail instead of pulling from Git LFS when the cache is missing"
+        required: false
+        default: true
+        type: boolean
+      save-on-pull-request:
+        description: "If true, also save the cache on pull request runs"
         required: false
         default: false
         type: boolean
@@ -41,80 +28,67 @@ defaults:
     shell: bash -l {0}
 
 concurrency:
-  # Only one workflow can run at a time
-  # the workflow group is a unique identifier and contains the workflow name, pull request number, atom data sparse, and regression data repo
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.atom-data-sparse == true && 'atom-data-sparse' || 'full-data' }}-${{ inputs.regression-data-repo }}
+  # one run per workflow, pull request, data mode and regression data repo
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.atom-data-sparse && 'atom-data-sparse' || 'full-data' }}-${{ inputs.regression-data-repo }}
   cancel-in-progress: true
-
 
 jobs:
   lfs-cache:
     if: github.repository_owner == 'tardis-sn'
     runs-on: ubuntu-latest
     steps:
-      - name: Extract repository name
-        id: repo-info
+      # Must match the path and cache key computed in setup-lfs/action.yml
+      - name: Resolve checkout path and cache key
+        id: repo
         run: |
-          repo_name=$(echo "${{ inputs.regression-data-repo }}" | cut -d'/' -f2)
-          echo "name=$repo_name" >> $GITHUB_OUTPUT
-          echo "Repository name: $repo_name"
+          name="${REPO#*/}"
+          echo "path=${name}" >> "$GITHUB_OUTPUT"
+          echo "cache-prefix=${name%-data}-${{ inputs.atom-data-sparse && 'atom-data-sparse' || 'full-data' }}" >> "$GITHUB_OUTPUT"
+          echo "sparse-path=${{ inputs.atom-data-sparse && 'atom_data/kurucz_cd23_chianti_H_He_latest.h5' || '' }}" >> "$GITHUB_OUTPUT"
+        env:
+          REPO: ${{ inputs.regression-data-repo }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           repository: ${{ inputs.regression-data-repo }}
-          path: ${{ steps.repo-info.outputs.name }}
-          sparse-checkout: ${{ inputs.atom-data-sparse == true && 'atom_data/kurucz_cd23_chianti_H_He.h5' || '' }}
-    
+          path: ${{ steps.repo.outputs.path }}
+          sparse-checkout: ${{ steps.repo.outputs.sparse-path }}
+
       - name: Create LFS file list
+        working-directory: ${{ steps.repo.outputs.path }}
         run: |
-          if [ "${{ inputs.atom-data-sparse }}" == "true" ]; then
-            echo "Using atom data sparse checkout"
-            echo "atom_data/kurucz_cd23_chianti_H_He.h5" > .lfs-files-list
+          if [ -n "$SPARSE_PATH" ]; then
+            echo "$SPARSE_PATH" > .lfs-files-list
           else
-            echo "Using full repository checkout"
             git lfs ls-files -l | cut -d' ' -f1 | sort > .lfs-files-list
           fi
-        working-directory: ${{ steps.repo-info.outputs.name }}
+        env:
+          SPARSE_PATH: ${{ steps.repo.outputs.sparse-path }}
 
       - name: Test cache availability
-        uses: actions/cache/restore@v4
-        id: test-lfs-cache-regression-data
+        uses: actions/cache/restore@v5
+        id: cache
         with:
-          path: ${{ steps.repo-info.outputs.name }}/.git/lfs
-          key: tardis-regression-${{ inputs.atom-data-sparse == true && 'atom-data-sparse' || 'full-data' }}-${{ hashFiles(format('{0}/.lfs-files-list', steps.repo-info.outputs.name)) }}-${{ inputs.regression-data-repo }}-v1
+          path: ${{ steps.repo.outputs.path }}/.git/lfs
+          key: ${{ steps.repo.outputs.cache-prefix }}-${{ hashFiles(format('{0}/.lfs-files-list', steps.repo.outputs.path)) }}-${{ inputs.regression-data-repo }}-v1
           lookup-only: true
-  
+
       - name: Fail if LFS pull is needed but not allowed
-        if: |
-          steps.test-lfs-cache-regression-data.outputs.cache-hit != 'true' && 
-          inputs.allow_lfs_pull != true
+        if: steps.cache.outputs.cache-hit != 'true' && !inputs.allow_lfs_pull
         run: |
           echo "Error: LFS pull is required but not allowed (allow_lfs_pull is false)"
           exit 1
-      
-      - name: Git LFS Pull Atom Data
-        if: ${{ inputs.atom-data-sparse && steps.test-lfs-cache-regression-data.outputs.cache-hit != 'true' && inputs.allow_lfs_pull }}
-        run: git lfs pull --include=atom_data/kurucz_cd23_chianti_H_He.h5
-        working-directory: ${{ steps.repo-info.outputs.name }}
-      
-      - name: Git LFS Pull Full Data
-        if: ${{ !inputs.atom-data-sparse && steps.test-lfs-cache-regression-data.outputs.cache-hit != 'true' && inputs.allow_lfs_pull }}
-        run: git lfs pull
-        working-directory: ${{ steps.repo-info.outputs.name }}
-      
-      - name: Git LFS Checkout
-        if: ${{ inputs.atom-data-sparse }}
-        run: git lfs checkout atom_data/kurucz_cd23_chianti_H_He.h5
-        working-directory: ${{ steps.repo-info.outputs.name }}
 
-      - name: Git LFS Checkout Full
-        if: ${{ !inputs.atom-data-sparse }}
-        run: git lfs checkout
-        working-directory: ${{ steps.repo-info.outputs.name }}
-  
-      - name: Save LFS cache if not found
-        uses: actions/cache/save@v4
-        if: ${{ steps.test-lfs-cache-regression-data.outputs.cache-hit != 'true' && !contains(github.ref, 'merge') }}
+      - name: Git LFS pull
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: ${{ steps.repo.outputs.path }}
+        run: git lfs pull ${SPARSE_PATH:+--include="$SPARSE_PATH"}
+        env:
+          SPARSE_PATH: ${{ steps.repo.outputs.sparse-path }}
+
+      - name: Save LFS cache
+        uses: actions/cache/save@v5
+        if: steps.cache.outputs.cache-hit != 'true' && (inputs.save-on-pull-request || !contains(github.ref, 'merge'))
         with:
-          path: ${{ steps.repo-info.outputs.name }}/.git/lfs
-          key: tardis-regression-${{ inputs.atom-data-sparse == true && 'atom-data-sparse' || 'full-data' }}-${{ hashFiles(format('{0}/.lfs-files-list', steps.repo-info.outputs.name)) }}-${{ inputs.regression-data-repo }}-v1
+          path: ${{ steps.repo.outputs.path }}/.git/lfs
+          key: ${{ steps.repo.outputs.cache-prefix }}-${{ hashFiles(format('{0}/.lfs-files-list', steps.repo.outputs.path)) }}-${{ inputs.regression-data-repo }}-v1

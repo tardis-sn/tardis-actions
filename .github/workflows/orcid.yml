@@ -1,0 +1,48 @@
+name: orcid-check
+
+# Checks the commit author emails of a pull request against the central .orcid.csv of tardis-sn/tardis and uploads the result as the artifact orcid-results-<head sha>.
+# The publish-orcid workflow comments on the pull request when the check fails.
+on:
+  workflow_call:
+
+jobs:
+  check-orcid:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      # A tardis pull request can add its own entry; every other repository reads the default branch of tardis
+      - name: Get .orcid.csv from tardis-sn/tardis
+        if: github.repository != 'tardis-sn/tardis'
+        run: |
+          gh api repos/tardis-sn/tardis/contents/.orcid.csv -H 'Accept: application/vnd.github.raw' > .orcid.csv
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Check if author email exists in orcid.csv
+        id: check_orcid
+        continue-on-error: true
+        run: |
+          echo "PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}"
+          grep "$(git log $PR_BASE_SHA..HEAD --pretty='%aE' | sort -u)" .orcid.csv
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+
+      - name: Save ORCID check result
+        if: always()
+        run: |
+          if [[ "${{ steps.check_orcid.outcome }}" == failure ]]; then
+            echo failure > orcid-status.txt
+          else
+            echo success > orcid-status.txt
+          fi
+
+      - name: Upload ORCID check result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: orcid-results-${{ github.event.pull_request.head.sha }}
+          path: orcid-status.txt

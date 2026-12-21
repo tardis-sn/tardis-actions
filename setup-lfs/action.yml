@@ -1,6 +1,5 @@
 name: "Setup LFS"
-description: "Sets up Git LFS, retrieves LFS cache and fails if cache is not available"
-
+description: "Clones a regression data repository and checks out its Git LFS files from the cache. Fails if the cache is not available."
 
 inputs:
   regression-data-repo:
@@ -8,49 +7,55 @@ inputs:
     required: false
     default: "tardis-sn/tardis-regression-data"
   atom-data-sparse:
-    description: "If true, only downloads atom_data/kurucz_cd23_chianti_H_He.h5 instead of full regression data"
+    description: "If true, only checks out atom_data/kurucz_cd23_chianti_H_He_latest.h5 instead of the full repository"
     required: false
-    default: 'false'
+    default: "false"
 
 runs:
   using: "composite"
   steps:
-    - name: Clone tardis-sn/tardis-regression-data
-      uses: actions/checkout@v4
+    # The checkout path is the repository name; the cache prefix drops its "-data" suffix (tardis-regression, carsus-regression, ...)
+    - name: Resolve checkout path and cache key
+      id: repo
+      shell: bash
+      run: |
+        name="${REPO#*/}"
+        echo "path=${name}" >> "$GITHUB_OUTPUT"
+        echo "cache-prefix=${name%-data}-${{ inputs.atom-data-sparse == 'true' && 'atom-data-sparse' || 'full-data' }}" >> "$GITHUB_OUTPUT"
+        echo "sparse-path=${{ inputs.atom-data-sparse == 'true' && 'atom_data/kurucz_cd23_chianti_H_He_latest.h5' || '' }}" >> "$GITHUB_OUTPUT"
+      env:
+        REPO: ${{ inputs.regression-data-repo }}
+
+    - name: Clone ${{ inputs.regression-data-repo }}
+      uses: actions/checkout@v6
       with:
-        repository: tardis-sn/tardis-regression-data
-        path: tardis-regression-data
-        sparse-checkout: ${{ inputs.atom-data-sparse == 'true' && 'atom_data/kurucz_cd23_chianti_H_He.h5' || '' }}
+        repository: ${{ inputs.regression-data-repo }}
+        path: ${{ steps.repo.outputs.path }}
+        sparse-checkout: ${{ steps.repo.outputs.sparse-path }}
         lfs: false
 
     - name: Create LFS file list
+      shell: bash
+      working-directory: ${{ steps.repo.outputs.path }}
       run: |
-        if [ "${{ inputs.atom-data-sparse }}" == "true" ]; then
-          echo "Using atom data sparse checkout"
-          echo "atom_data/kurucz_cd23_chianti_H_He.h5" > .lfs-files-list
+        if [ -n "$SPARSE_PATH" ]; then
+          echo "$SPARSE_PATH" > .lfs-files-list
         else
-          echo "Using full repository checkout"
           git lfs ls-files -l | cut -d' ' -f1 | sort > .lfs-files-list
         fi
-      working-directory: tardis-regression-data
-      shell: bash
-    
+      env:
+        SPARSE_PATH: ${{ steps.repo.outputs.sparse-path }}
+
     - name: Restore LFS cache
-      uses: actions/cache/restore@v4
-      id: lfs-cache-regression-data
+      uses: actions/cache/restore@v5
       with:
-        path: tardis-regression-data/.git/lfs
-        key: tardis-regression-${{ inputs.atom-data-sparse == 'true' && 'atom-data-sparse' || 'full-data' }}-${{ hashFiles('tardis-regression-data/.lfs-files-list') }}-${{ inputs.regression-data-repo }}-v1
+        path: ${{ steps.repo.outputs.path }}/.git/lfs
+        key: ${{ steps.repo.outputs.cache-prefix }}-${{ hashFiles(format('{0}/.lfs-files-list', steps.repo.outputs.path)) }}-${{ inputs.regression-data-repo }}-v1
         fail-on-cache-miss: true
 
-    - name: Git LFS Checkout (Full)
-      if: inputs.atom-data-sparse != 'true' && steps.lfs-cache-regression-data.outputs.cache-hit == 'true'
-      run: git lfs checkout
-      working-directory: tardis-regression-data
+    - name: Git LFS checkout
       shell: bash
-
-    - name: Git LFS Checkout (Sparse)
-      if: inputs.atom-data-sparse == 'true' && steps.lfs-cache-regression-data.outputs.cache-hit == 'true'
-      run: git lfs checkout atom_data/kurucz_cd23_chianti_H_He.h5
-      working-directory: tardis-regression-data
-      shell: bash
+      working-directory: ${{ steps.repo.outputs.path }}
+      run: git lfs checkout $SPARSE_PATH
+      env:
+        SPARSE_PATH: ${{ steps.repo.outputs.sparse-path }}

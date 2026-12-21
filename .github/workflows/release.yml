@@ -1,0 +1,115 @@
+name: release
+
+# Tags the next version, creates the GitHub release and adds the Zenodo DOI badge and git-cliff changelog
+on:
+  workflow_call:
+    inputs:
+      project-name:
+        description: "Name used in the release title and body, for example TARDIS"
+        required: true
+        type: string
+      concept-doi:
+        description: "Zenodo concept record id of the project"
+        required: true
+        type: string
+      regression-data-repo:
+        description: "Regression data repository whose HEAD commit is recorded in the release notes"
+        required: true
+        type: string
+    secrets:
+      BOT_TOKEN:
+        required: true
+
+defaults:
+  run:
+    shell: bash -l {0}
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Get regression data commit
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.regression-data-repo }}
+          path: regression-data
+          fetch-depth: 1
+
+      - name: Record regression data commit
+        run: echo "REGRESSION_DATA_COMMIT=$(git -C regression-data rev-parse HEAD)" >> $GITHUB_ENV
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+
+      - name: Install setuptools_scm
+        run: pip install "setuptools_scm<7"
+
+      - name: Show current version
+        run: python .ci-helpers/get_current_version.py
+
+      - name: Get next version
+        run: |
+          python .ci-helpers/get_next_version.py
+          echo "NEW_TAG=$(python .ci-helpers/get_next_version.py)" >> $GITHUB_ENV
+
+      - name: Initialize release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: ${{ inputs.project-name }} v${{ env.NEW_TAG }}
+          tag_name: release-${{ env.NEW_TAG }}
+          token: ${{ secrets.BOT_TOKEN }}
+          body: "This release has been created automatically by the ${{ inputs.project-name }} continuous delivery pipeline."
+          draft: false
+
+      - name: Wait for Zenodo to update the latest release
+        run: sleep 120
+
+      - name: Fetch Latest DOI from Zenodo
+        run: |
+          # BibTeX record of the latest version, following redirects from the concept record
+          response=$(curl -s -L -H "Accept: application/x-bibtex" "https://zenodo.org/api/records/${CONCEPT_DOI}")
+          doi=$(echo "$response" | grep -oP 'doi\s*=\s*{([^}]+)}' | grep -oP '\{([^}]+)\}' | sed 's/[{}]//g')
+          url=$(echo "$response" | grep -oP 'url\s*=\s*{([^}]+)}' | grep -oP '\{([^}]+)\}' | sed 's/[{}]//g')
+          echo "Extracted DOI: ${doi}"
+          echo "Extracted URL: ${url}"
+          echo "doi_badge=[![DOI Badge](https://img.shields.io/badge/DOI-${doi}-blue)](${url})" >> $GITHUB_ENV
+          echo "doi_url=${url}" >> $GITHUB_ENV
+        env:
+          CONCEPT_DOI: ${{ inputs.concept-doi }}
+
+      - name: Generate and process changelog
+        id: git-cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: pyproject.toml
+          args: --verbose --unreleased --tag ${{ env.NEW_TAG }}
+        env:
+          OUTPUT: CHANGELOG.md
+          GITHUB_REPO: ${{ github.repository }}
+
+      - name: Update release with changelog and DOI
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: release-${{ env.NEW_TAG }}
+          token: ${{ secrets.BOT_TOKEN }}
+          body: |
+            This release has been created automatically by the ${{ inputs.project-name }} continuous delivery pipeline.
+            ${{ env.doi_badge }}
+            ${{ steps.git-cliff.outputs.content }}
+
+            Regression data: [${{ env.REGRESSION_DATA_COMMIT }}](https://github.com/${{ inputs.regression-data-repo }}/commit/${{ env.REGRESSION_DATA_COMMIT }})
+
+            A complete list of changes for this release is available at [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md).
+          files: |
+            conda-osx-arm64.lock
+            conda-linux-64.lock
+            conda-osx-64.lock
+            conda-lock.yml
+          fail_on_unmatched_files: false
+          draft: false
