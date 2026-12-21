@@ -17,6 +17,11 @@ on:
         required: false
         default: true
         type: boolean
+      save-on-pull-request:
+        description: "If true, also save the cache on pull request runs"
+        required: false
+        default: false
+        type: boolean
 
 defaults:
   run:
@@ -83,7 +88,7 @@ jobs:
 
       - name: Save LFS cache
         uses: actions/cache/save@v5
-        if: steps.cache.outputs.cache-hit != 'true' && !contains(github.ref, 'merge')
+        if: steps.cache.outputs.cache-hit != 'true' && (inputs.save-on-pull-request || !contains(github.ref, 'merge'))
         with:
           path: ${{ steps.repo.outputs.path }}/.git/lfs
           key: ${{ steps.repo.outputs.cache-prefix }}-${{ hashFiles(format('{0}/.lfs-files-list', steps.repo.outputs.path)) }}-${{ inputs.regression-data-repo }}-v1
